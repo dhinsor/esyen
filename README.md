@@ -4,8 +4,6 @@ A macOS menu bar app that prevents your Mac from sleeping — by wrapping two bu
 
 The name comes from **เอสเปรสโซ่เย็น** ("esyen") — Thai-style iced espresso.
 
-<img src="esyen-app-icon.png" alt="Esyen icon" width="180">
-
 ## Two modes
 
 - **Awake** — uses `caffeinate` to block idle and display sleep. No special permissions required.
