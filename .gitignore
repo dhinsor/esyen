@@ -1,0 +1,24 @@
+# Build artifacts (regenerate via setup.py py2app)
+build/
+dist/
+*.egg-info/
+
+# Icon build intermediate (regenerate via sips + iconutil)
+esyen.iconset/
+
+# Python venv
+.venv/
+venv/
+
+# Python cache
+__pycache__/
+*.pyc
+*.pyo
+
+# macOS
+.DS_Store
+
+# Editor
+.vscode/
+.idea/
+*.swp
