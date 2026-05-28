@@ -12,8 +12,10 @@ run:  python3 esyen.py
 
 import os
 import re
+import json
 import time
 import atexit
+import signal
 import subprocess
 from typing import Optional
 
@@ -40,6 +42,10 @@ PMSET      = "/usr/bin/pmset"
 # App icon (สำหรับ dock / cmd+tab — ไม่ใช่ menu bar icon)
 APP_ICON_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)),
                               "esyen-app-icon.png")
+
+# State file — ใช้ detect unclean shutdown (aggressive mode ค้าง)
+STATE_DIR = os.path.expanduser("~/.esyen")
+STATE_FILE = os.path.join(STATE_DIR, "state.json")
 
 
 class EsyenApp(rumps.App):
@@ -71,8 +77,54 @@ class EsyenApp(rumps.App):
         self._timer = rumps.Timer(self._on_tick, 1)
         self._timer.start()
 
+        # Signal handlers — cleanup ก่อน process ถูกฆ่า (SIGKILL handle ไม่ได้ → พึ่ง state file แทน)
+        self._setup_signal_handlers()
+
         # Best-effort cleanup ตอน process ปิดผิดปกติ
         atexit.register(self._cleanup_at_exit)
+
+    # ── State file (crash recovery) ────────────────────────
+    def _write_state_file(self):
+        """บันทึกว่า aggressive mode active — ใช้ detect unclean shutdown"""
+        try:
+            os.makedirs(STATE_DIR, exist_ok=True)
+            with open(STATE_FILE, 'w') as f:
+                json.dump({"pid": os.getpid(), "timestamp": time.time()}, f)
+        except Exception:
+            pass
+
+    @staticmethod
+    def _clear_state_file():
+        """ลบ state file — aggressive mode ปิดเรียบร้อย"""
+        try:
+            os.remove(STATE_FILE)
+        except FileNotFoundError:
+            pass
+        except Exception:
+            pass
+
+    @staticmethod
+    def _has_dirty_state() -> bool:
+        return os.path.exists(STATE_FILE)
+
+    # ── Signal handlers ──────────────────────────────────────
+    def _setup_signal_handlers(self):
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            signal.signal(sig, self._signal_handler)
+
+    def _signal_handler(self, signum, frame):
+        self._kill_caffeinate()
+        if self._aggressive_active:
+            try:
+                subprocess.run(
+                    ["sudo", "-n", PMSET, "-a", "disablesleep", "0"],
+                    timeout=2, capture_output=True
+                )
+            except Exception:
+                pass
+            self._aggressive_active = False
+            self._clear_state_file()
+        os._exit(0)
 
     # ── Menu construction ─────────────────────────────────
     def _build_menu(self):
@@ -237,9 +289,18 @@ class EsyenApp(rumps.App):
             return False
 
     def _check_orphan_aggressive(self):
-        """ถ้า disablesleep ค้างอยู่ตั้งแต่ Esyen ยังไม่เริ่ม → ถามผู้ใช้"""
-        if not self._read_disablesleep_state():
+        """ถ้า disablesleep ค้าง (จาก state file หรือ pmset -g) → ถามผู้ใช้"""
+        dirty_state = self._has_dirty_state()
+        disablesleep_on = self._read_disablesleep_state()
+
+        # state file ค้างแต่ disablesleep ปิดแล้ว → ลบ stale file จบ
+        if dirty_state and not disablesleep_on:
+            self._clear_state_file()
             return
+
+        if not disablesleep_on:
+            return
+
         response = self._show_alert(
             "Aggressive Mode is active",
             "Found pmset disablesleep=1 already enabled "
@@ -251,11 +312,13 @@ class EsyenApp(rumps.App):
             if not self._set_disablesleep(False):
                 rumps.notification("Esyen", "Could not disable",
                                    "Try: sudo pmset -a disablesleep 0")
+            self._clear_state_file()
         else:
             # sync state ใน app ให้ตรงระบบ — ไม่รู้เวลาเหลือ ใส่ default 2 ชม.
             self._aggressive_active = True
             self._aggressive_expiry = time.monotonic() + 2 * 60 * 60
-            self._aggressive_duration_label = None  # ไม่รู้ว่าตั้งไว้กี่ชั่วโมง
+            self._aggressive_duration_label = None
+            self._write_state_file()
 
     def _activate_aggressive(self, label: str, duration_secs: int):
         # ถ้า active อยู่แล้ว → แค่อัปเดต timer ไม่ขอ password ใหม่
@@ -286,6 +349,7 @@ class EsyenApp(rumps.App):
         self._aggressive_active = True
         self._aggressive_expiry = time.monotonic() + duration_secs
         self._aggressive_duration_label = label
+        self._write_state_file()
         self._refresh_ui()
 
     def _deactivate_aggressive(self, silent: bool = False):
@@ -294,6 +358,7 @@ class EsyenApp(rumps.App):
         self._aggressive_active = False
         self._aggressive_expiry = None
         self._aggressive_duration_label = None
+        self._clear_state_file()
         self._refresh_ui()
         if not ok and not silent:
             rumps.notification("Esyen", "Could not fully disable",
@@ -306,16 +371,18 @@ class EsyenApp(rumps.App):
             self._refresh_ui()
 
     def _cleanup_at_exit(self):
-        """Best-effort — ตอน process ปิดผิดปกติ พยายามคืน disablesleep เป็น 0"""
+        """Best-effort — ใช้ sudo -n (non-interactive, ไม่เด้ง dialog) ถ้า credentials ยัง cache อยู่ก็สำเร็จ
+           ถ้าไม่สำเร็จ → state file ยังค้าง → startup ครั้งถัดไปจะจับได้"""
         if not self._aggressive_active:
             return
         try:
             subprocess.run(
-                [PMSET, "-a", "disablesleep", "0"],
+                ["sudo", "-n", PMSET, "-a", "disablesleep", "0"],
                 timeout=2, capture_output=True
             )
         except Exception:
             pass
+        self._clear_state_file()
 
     # ── Tick: timeout sync + UI refresh ──────────────────
     def _on_tick(self, _sender):
